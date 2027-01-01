@@ -1,0 +1,392 @@
+/* Pindowloader: a contact sheet on a light table. Pins sit in film strips,
+   numbered like the files in the zip; china-marker red marks the actions. */
+
+@font-face {
+  font-family: "Archivo";
+  src: url("/fonts/archivo.woff2") format("woff2");
+  font-weight: 100 900;
+  font-stretch: 62% 125%;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: light dark;
+  --table: #edf1f2;     /* light table */
+  --surface: #ffffff;
+  --ink: #1e282c;       /* graphite */
+  --muted: #56666b;
+  --line: #c3ced1;
+  --film: #1e2528;      /* film base */
+  --film-frame: #2d3639;
+  --edge: #a3b2b6;      /* edge printing */
+  --sprocket: #edf1f2;
+  --marker: #c42b2b;    /* china marker */
+  --on-marker: #ffffff;
+  --font: "Archivo", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --gutter: 16px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --table: #182023;
+    --surface: #212b2e;
+    --ink: #e3eaec;
+    --muted: #9aaaae;
+    --line: #36454a;
+    --film: #0e1315;
+    --film-frame: #1f282b;
+    --edge: #8c9ca0;
+    --sprocket: #182023;
+    --marker: #e5484d;
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  min-height: 100dvh;
+  padding: max(24px, env(safe-area-inset-top)) var(--gutter) calc(140px + env(safe-area-inset-bottom));
+  background: var(--table);
+  color: var(--ink);
+  font-family: var(--font);
+  font-size: 16px;
+  line-height: 1.5;
+}
+
+.masthead,
+main,
+.dock-inner {
+  max-width: 560px;
+  margin-inline: auto;
+}
+
+/* The one loud piece of type: the name, set wide and heavy. */
+.wordmark {
+  margin: 4px 0 0;
+  font-size: clamp(30px, 10.2vw, 54px);
+  font-weight: 800;
+  font-stretch: 125%;
+  letter-spacing: -0.02em;
+  line-height: 1;
+}
+
+.tagline {
+  max-width: 34ch;
+  margin: 12px 0 28px;
+  color: var(--muted);
+}
+
+label {
+  display: block;
+  margin-bottom: 8px;
+  font-weight: 650;
+}
+
+.field {
+  display: flex;
+  gap: 8px;
+}
+
+input {
+  flex: 1;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1.5px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: 16px; /* 16px stops iOS from zooming in */
+}
+
+#passcode {
+  width: 100%;
+}
+
+input::placeholder {
+  color: var(--muted);
+  opacity: 0.7;
+}
+
+button {
+  font: inherit;
+  cursor: pointer;
+}
+
+input:focus-visible,
+button:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--marker);
+  outline-offset: 3px;
+}
+
+.primary {
+  display: block;
+  width: 100%;
+  margin-top: 16px;
+  padding: 14px 18px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--marker);
+  color: var(--on-marker);
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.primary:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.paste {
+  padding: 0 16px;
+  border: 1.5px solid var(--line);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.quiet {
+  padding: 8px 4px;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 15px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.hint {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.has-board .hint {
+  display: none;
+}
+
+.message {
+  min-height: 1.5em;
+  margin: 12px 0 0;
+  font-size: 15px;
+}
+
+.message.error {
+  color: var(--marker);
+  font-weight: 650;
+}
+
+/* Board */
+
+.board {
+  margin-top: 24px;
+}
+
+.board h2 {
+  margin: 0;
+  font-size: clamp(24px, 7vw, 32px);
+  font-weight: 750;
+  font-stretch: 112%;
+  line-height: 1.15;
+  overflow-wrap: anywhere;
+}
+
+.summary {
+  max-width: 60ch;
+  margin: 8px 0 20px;
+  color: var(--muted);
+}
+
+/* Contact sheet: strips run edge to edge on a phone. */
+.sheet {
+  display: grid;
+  gap: 10px;
+  margin-inline: calc(var(--gutter) * -1);
+}
+
+@media (min-width: 600px) {
+  .sheet {
+    margin-inline: 0;
+  }
+}
+
+.strip {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  padding: 20px 10px;
+  background: var(--film);
+}
+
+.strip::before,
+.strip::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  height: 6px;
+  border-radius: 1px;
+  background: repeating-linear-gradient(90deg, var(--sprocket) 0 7px, transparent 7px 16px);
+  opacity: 0.85;
+}
+
+.strip::before {
+  top: 7px;
+}
+
+.strip::after {
+  bottom: 7px;
+}
+
+.frame {
+  display: grid;
+  gap: 6px;
+  color: var(--edge);
+  text-decoration: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.frame img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 4 / 5;
+  object-fit: cover;
+  background: var(--film-frame);
+}
+
+.frame:active img {
+  opacity: 0.8;
+}
+
+/* Edge printing: frame number left, slide count right. */
+.edge {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  font-stretch: 62%;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.06em;
+  line-height: 1;
+}
+
+/* Dock */
+
+.dock {
+  position: fixed;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  padding: 12px var(--gutter) calc(12px + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--line);
+  background: color-mix(in srgb, var(--table) 90%, transparent);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+}
+
+.dock .primary {
+  margin-top: 0;
+}
+
+.bar {
+  height: 6px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--line);
+}
+
+.bar span {
+  display: block;
+  width: 0;
+  height: 100%;
+  background: var(--marker);
+  transition: width 0.2s linear;
+}
+
+.progress-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+#progress-text {
+  margin: 8px 0 0;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.saves {
+  display: grid;
+  gap: 12px;
+  padding-top: 6px;
+}
+
+.save {
+  position: relative;
+}
+
+.save .primary {
+  background: var(--ink);
+  color: var(--table);
+}
+
+/* The grease-pencil ring drawn round the finished zip. */
+.save svg {
+  position: absolute;
+  top: -9px;
+  left: -7px;
+  width: calc(100% + 14px);
+  height: calc(100% + 18px);
+  overflow: visible;
+  pointer-events: none;
+}
+
+.save path {
+  fill: none;
+  stroke: var(--marker);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  animation: mark 650ms ease-out 120ms forwards;
+}
+
+@keyframes mark {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.save-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .save path {
+    animation: none;
+    stroke-dashoffset: 0;
+  }
+
+  .bar span {
+    transition: none;
+  }
+}

@@ -90,6 +90,12 @@ gallery-dl and means some pins failed: usually a private board without
 cookies, a mistyped URL, or a network problem. `2` means the command itself
 was wrong (bad option, or not a Pinterest URL).
 
+## On your phone
+
+The `web/` folder holds a private web page that does the same job from a
+phone: paste a board link, tap **Download all**, save the zip. See
+[web/README.md](web/README.md).
+
 ## Use responsibly
 
 Download boards you have the right to use, such as your own saves or for
