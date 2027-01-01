@@ -304,6 +304,39 @@ a:focus-visible {
   margin-top: 0;
 }
 
+.actions {
+  display: grid;
+  gap: 10px;
+}
+
+.secondary {
+  display: block;
+  width: 100%;
+  padding: 12px 18px;
+  border: 1.5px solid var(--ink);
+  border-radius: 12px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 16px;
+  font-weight: 650;
+}
+
+.dock-note {
+  margin: 0 0 12px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.share {
+  display: grid;
+  gap: 4px;
+  padding-top: 6px;
+}
+
+.share .save-hint {
+  margin-top: 8px;
+}
+
 .bar {
   height: 6px;
   overflow: hidden;

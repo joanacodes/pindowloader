@@ -10,6 +10,24 @@ const EXTENSIONS = {
   "image/gif": "gif",
   "video/mp4": "mp4",
 };
+const TYPES = Object.fromEntries(Object.entries(EXTENSIONS).map(([type, ext]) => [ext, type]));
+
+// iPhone: pictures go to Photos through the share sheet, a group at a time.
+const PHOTO_GROUP = 40;
+const PHOTO_GROUP_BYTES = 45 * 1024 * 1024; // keep each group small enough for the share sheet
+const IS_IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+  (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+
+function canShareFiles() {
+  try {
+    const probe = new File([new Uint8Array([0xff, 0xd8, 0xff])], "probe.jpg", { type: "image/jpeg" });
+    return typeof navigator.share === "function" && !!navigator.canShare?.({ files: [probe] });
+  } catch {
+    return false;
+  }
+}
+
+const SAVE_TO_PHOTOS = IS_IOS && canShareFiles();
 
 const $ = (id) => document.getElementById(id);
 const els = {
@@ -28,11 +46,18 @@ const els = {
   summary: $("board-summary"),
   sheet: $("sheet"),
   dock: $("dock"),
+  dockNote: $("dock-note"),
+  actions: $("actions"),
+  photos: $("photos"),
   download: $("download"),
   progress: $("progress"),
   bar: $("bar-fill"),
   progressText: $("progress-text"),
   stop: $("stop"),
+  share: $("share"),
+  shareButton: $("share-button"),
+  shareNote: $("share-note"),
+  shareStop: $("share-stop"),
   saves: $("saves"),
 };
 
@@ -304,7 +329,14 @@ async function openBoard(link) {
     els.summary.textContent = describe(target);
     say("");
     const files = fileCount(target);
-    els.download.textContent = `Download all ${plural(files, "file", "files")}`;
+    if (SAVE_TO_PHOTOS) {
+      els.photos.hidden = false;
+      els.photos.textContent = `Save all ${files} to Photos`;
+      els.download.className = "secondary";
+      els.download.textContent = "Download as a zip instead";
+    } else {
+      els.download.textContent = `Download all ${plural(files, "file", "files")}`;
+    }
     els.dock.hidden = false;
   } catch (err) {
     if (err.name === "AbortError") return;
@@ -322,10 +354,28 @@ async function openBoard(link) {
 
 function resetDock() {
   els.progress.hidden = true;
+  els.share.hidden = true;
   els.saves.hidden = true;
   els.saves.replaceChildren();
-  els.download.hidden = false;
+  els.dockNote.hidden = true;
+  els.actions.hidden = false;
   els.bar.style.width = "0%";
+}
+
+/** Every file of the board in order, named by position: "Pin 07 - 03". */
+function buildFiles(current) {
+  const width = Math.max(2, String(current.pins.length).length);
+  const files = [];
+  current.pins.forEach((pin, i) => {
+    pin.media.forEach((media, j) => {
+      files.push({
+        url: media.url,
+        ext: media.kind === "video" ? "mp4" : "jpg",
+        base: `Pin ${pad(i + 1, width)}${pin.media.length > 1 ? ` - ${pad(j + 1, 2)}` : ""}`,
+      });
+    });
+  });
+  return files;
 }
 
 const extensionOf = (url) =>
@@ -437,22 +487,13 @@ async function downloadAll() {
   if (!job || downloading) return;
   const current = job;
   const folder = safeName(current.title);
-  const width = Math.max(2, String(current.pins.length).length);
-  const files = [];
-  current.pins.forEach((pin, i) => {
-    pin.media.forEach((media, j) => {
-      files.push({
-        url: media.url,
-        ext: media.kind === "video" ? "mp4" : "jpg",
-        name: `${folder}/Pin ${pad(i + 1, width)}${pin.media.length > 1 ? ` - ${pad(j + 1, 2)}` : ""}`,
-      });
-    });
-  });
+  const files = buildFiles(current).map((file) => ({ ...file, name: `${folder}/${file.base}` }));
 
   const controller = new AbortController();
   downloading = controller;
   const { signal } = controller;
-  els.download.hidden = true;
+  els.actions.hidden = true;
+  els.dockNote.hidden = true;
   els.saves.hidden = true;
   els.progress.hidden = false;
   els.open.disabled = true;
@@ -525,6 +566,164 @@ async function downloadAll() {
   showSaves(blobs, folder, files.length - missing.length, missing.length);
 }
 
+// --- save to Photos (iPhone) ---------------------------------------------------
+
+const stopped = () => new DOMException("Stopped", "AbortError");
+
+function showDockNote(text) {
+  els.dockNote.textContent = text;
+  els.dockNote.hidden = false;
+}
+
+function showPhotoProgress(run) {
+  els.bar.style.width = `${(run.fetched / run.files.length) * 100}%`;
+  els.progressText.textContent = `Getting photos: ${run.fetched} of ${run.files.length}. Keep this page open.`;
+}
+
+/** Fetch the next group in board order; a big group stops early to stay light. */
+async function fetchGroup(run, signal) {
+  const start = run.next;
+  let stopAt = Math.min(run.files.length, start + PHOTO_GROUP);
+  let cursor = start;
+  let bytes = 0;
+  const got = [];
+  async function worker() {
+    while (cursor < stopAt && !signal.aborted) {
+      const index = cursor++;
+      const file = run.files[index];
+      try {
+        const { data, ext } = await fetchFile(file, signal);
+        if (signal.aborted) return;
+        const type = TYPES[ext] || "application/octet-stream";
+        got.push({ index, file: new File([data], `${file.base}.${ext}`, { type }) });
+        bytes += data.length;
+        if (bytes >= PHOTO_GROUP_BYTES) stopAt = cursor; // finish what's in flight, start nothing new
+      } catch (err) {
+        if (signal.aborted) return;
+        if (err.code === "bad_passcode") throw err;
+        run.missing++;
+      }
+      run.fetched++;
+      showPhotoProgress(run);
+    }
+  }
+  await Promise.all(Array.from({ length: WORKERS }, worker));
+  if (signal.aborted) throw stopped();
+  run.next = cursor;
+  return got.sort((a, b) => a.index - b.index);
+}
+
+/** Put one group on the Save button. Resolves "saved", or {error} if the share sheet refuses it. */
+function offerGroup(items, note, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(stopped());
+      return;
+    }
+    const first = items[0].index + 1;
+    const last = items[items.length - 1].index + 1;
+    const hasVideo = items.some((item) => item.file.type.startsWith("video/"));
+    const noun = hasVideo ? "Items" : items.length === 1 ? "Image" : "Images";
+    els.shareButton.textContent = first === last ? `Save photo ${first}` : `Save photos ${first}–${last}`;
+    els.shareNote.textContent = note || `Tap it, then choose “Save ${items.length} ${noun}”.`;
+    const wrap = els.shareButton.parentElement;
+    wrap.querySelector("svg")?.remove();
+    wrap.append(ring());
+    els.progress.hidden = true;
+    els.share.hidden = false;
+
+    const finish = (value, failed) => {
+      signal.removeEventListener("abort", onAbort);
+      els.shareButton.onclick = null;
+      if (failed) reject(value);
+      else resolve(value);
+    };
+    const onAbort = () => finish(stopped(), true);
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    els.shareButton.onclick = () => {
+      // Called straight from the tap: iOS only opens the share sheet for a fresh tap.
+      navigator.share({ files: items.map((item) => item.file) }).then(
+        () => finish("saved"),
+        (err) => {
+          if (signal.aborted) return;
+          if (err.name === "AbortError") {
+            els.shareNote.textContent = "Not saved yet. Tap the button to try again.";
+            return;
+          }
+          finish({ error: err });
+        },
+      );
+    };
+  });
+}
+
+async function saveToPhotos() {
+  if (!job || downloading) return;
+  const run = { files: buildFiles(job), next: 0, fetched: 0, saved: 0, missing: 0 };
+  const controller = new AbortController();
+  downloading = controller;
+  const { signal } = controller;
+  els.actions.hidden = true;
+  els.dockNote.hidden = true;
+  els.saves.hidden = true;
+  els.share.hidden = true;
+  els.progress.hidden = false;
+  els.open.disabled = true;
+  say("");
+  showPhotoProgress(run);
+  await keepAwake(true);
+
+  let outcome = "done";
+  try {
+    while (run.next < run.files.length) {
+      els.share.hidden = true;
+      els.progress.hidden = false;
+      showPhotoProgress(run);
+      const queue = [await fetchGroup(run, signal)].filter((group) => group.length);
+      let note = "";
+      while (queue.length) {
+        const group = queue.shift();
+        const result = await offerGroup(group, note, signal);
+        note = "";
+        if (result === "saved") {
+          run.saved += group.length;
+        } else if (group.length > 5) {
+          // The share sheet turned the group down, usually for being too big: halve it.
+          const half = Math.ceil(group.length / 2);
+          queue.unshift(group.slice(0, half), group.slice(half));
+          note = "That was too many at once, so they're split into smaller groups. Tap again.";
+        } else {
+          run.missing += group.length;
+        }
+      }
+    }
+  } catch (err) {
+    outcome = err.code === "bad_passcode" ? "passcode" : err.name === "AbortError" ? "stopped" : "error";
+    controller.abort();
+    if (outcome === "error") console.error(err);
+  } finally {
+    await keepAwake(false);
+    if (downloading === controller) downloading = null;
+    els.open.disabled = false;
+  }
+
+  if (outcome === "passcode") {
+    forgetPasscode();
+    return;
+  }
+  resetDock();
+  if (outcome === "stopped") {
+    showDockNote(run.saved ? `Stopped. ${plural(run.saved, "photo was", "photos were")} saved before that.` : "Stopped.");
+  } else if (outcome === "error") {
+    showDockNote("Something went wrong while saving. Try again, or download the zip instead.");
+  } else {
+    let text = `Done: ${plural(run.saved, "photo", "photos")} saved. They're at the end of Recents in Photos.`;
+    if (run.missing) text += ` ${plural(run.missing, "file", "files")} couldn't be saved.`;
+    showDockNote(text);
+  }
+}
+
 // --- wiring ------------------------------------------------------------------
 
 els.lockForm.addEventListener("submit", async (event) => {
@@ -577,7 +776,9 @@ if (navigator.clipboard?.readText) {
 }
 
 els.download.addEventListener("click", downloadAll);
+els.photos.addEventListener("click", saveToPhotos);
 els.stop.addEventListener("click", () => downloading?.abort());
+els.shareStop.addEventListener("click", () => downloading?.abort());
 
 function start() {
   // A link like https://…/#key=PASSCODE sets the passcode once, then the key leaves the address bar.

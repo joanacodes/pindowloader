@@ -13,9 +13,14 @@ It runs on Vercel: a static page in `public/` and two small functions in `api/`.
 - `api/image.js` fetches each file for the page, because Pinterest's image
   server doesn't let web pages download images directly. When Pinterest
   refuses an original, it tries the other file types and then the 736px copy.
-- The page builds the zip in the browser (`public/zip.js`). Files are named by
-  board order: `Pin 07 - 03.jpg` is the 7th pin's 3rd slide. Pins that appear
-  twice (a board's sections repeat its pins) are saved once.
+- On iPhone, **Save to Photos** fetches the images in groups of about 40 and
+  hands each group to the share sheet: tap the button, then **Save Images**,
+  and they go into the Photos app. If the share sheet refuses a group, it's
+  split in half. A web page can't write to Photos without that tap.
+- Elsewhere (and on iPhone, as a second option) the page builds a zip in the
+  browser (`public/zip.js`). Files are named by board order: `Pin 07 - 03.jpg`
+  is the 7th pin's 3rd slide. Pins that appear twice (a board's sections
+  repeat its pins) are saved once.
 - Every request needs the passcode stored in the `PASSCODE` environment variable.
 
 ## Using it
@@ -50,7 +55,9 @@ npm test
 node scripts/e2e.cjs http://localhost:8787 anything https://pin.it/XXXX /tmp/out
 ```
 
-The second one drives the page in a phone-sized browser and needs Playwright.
+The second one drives the page in a phone-sized browser and needs Playwright;
+`scripts/e2e-photos.cjs` (same arguments) does the same for Save to Photos
+with a stand-in share sheet.
 `scripts/live-check.mjs` reads a real board from the command line, and
 `scripts/render-icons.cjs` redraws the PNG icons from `public/icon.svg`.
 

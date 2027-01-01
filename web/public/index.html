@@ -55,12 +55,23 @@
 
   <div id="dock" class="dock" hidden>
     <div class="dock-inner">
-      <button type="button" id="download" class="primary">Download all</button>
+      <p id="dock-note" class="dock-note" role="status" hidden></p>
+      <div id="actions" class="actions">
+        <button type="button" id="photos" class="primary" hidden>Save to Photos</button>
+        <button type="button" id="download" class="primary">Download all</button>
+      </div>
       <div id="progress" class="progress" hidden>
         <div class="bar" aria-hidden="true"><span id="bar-fill"></span></div>
         <div class="progress-row">
           <p id="progress-text" role="status" aria-live="polite"></p>
           <button type="button" id="stop" class="quiet">Stop</button>
+        </div>
+      </div>
+      <div id="share" class="share" hidden>
+        <div class="save"><button type="button" id="share-button" class="primary">Save photos</button></div>
+        <div class="progress-row">
+          <p id="share-note" class="save-hint" role="status" aria-live="polite"></p>
+          <button type="button" id="share-stop" class="quiet">Stop</button>
         </div>
       </div>
       <div id="saves" class="saves" hidden></div>

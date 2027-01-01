@@ -45,12 +45,12 @@ const [, , base, passcode, link, out] = process.argv;
   await page.click("#download");
   await page.waitForTimeout(1200);
   await page.screenshot({ path: join(out, "3-progress.png") });
-  await page.locator(".save .primary").first().waitFor({ timeout: 300000 });
-  console.log(`zip ready in ${((Date.now() - dlStart) / 1000).toFixed(1)}s:`, await page.textContent(".save .primary"));
-  console.log("hint:", await page.textContent(".save-hint"));
+  await page.locator("#saves .save .primary").first().waitFor({ timeout: 300000 });
+  console.log(`zip ready in ${((Date.now() - dlStart) / 1000).toFixed(1)}s:`, await page.textContent("#saves .save .primary"));
+  console.log("hint:", await page.textContent("#saves .save-hint"));
   await page.waitForTimeout(900); // let the ring finish drawing
   await page.screenshot({ path: join(out, "4-ready.png") });
-  const [download] = await Promise.all([page.waitForEvent("download"), page.click(".save .primary")]);
+  const [download] = await Promise.all([page.waitForEvent("download"), page.click("#saves .save .primary")]);
   const zipPath = join(out, download.suggestedFilename());
   await download.saveAs(zipPath);
   console.log("saved:", zipPath);
