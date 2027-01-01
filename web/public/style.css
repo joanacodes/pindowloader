@@ -191,6 +191,122 @@ a:focus-visible {
   font-weight: 650;
 }
 
+/* Private page */
+
+.lock h2 {
+  margin: 0 0 8px;
+  font-size: 24px;
+  font-weight: 750;
+  font-stretch: 112%;
+}
+
+.lock p {
+  max-width: 40ch;
+  margin: 0;
+}
+
+.code-entry {
+  margin-top: 24px;
+}
+
+.code-entry summary {
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.code-entry form {
+  margin-top: 14px;
+}
+
+/* Tabs: the current one is underlined in china marker. */
+
+.tabs {
+  display: flex;
+  gap: 28px;
+  margin: 0 0 22px;
+  border-bottom: 1px solid var(--line);
+}
+
+.tab {
+  margin-bottom: -1px;
+  padding: 10px 0;
+  border: 0;
+  border-bottom: 3px solid transparent;
+  background: none;
+  color: var(--muted);
+  font-size: 17px;
+  font-weight: 650;
+}
+
+.tab[aria-current="page"] {
+  border-bottom-color: var(--marker);
+  color: var(--ink);
+}
+
+/* Library: each saved board is a short strip of film. */
+
+.library h2 {
+  margin: 0;
+  font-size: clamp(24px, 7vw, 32px);
+  font-weight: 750;
+  font-stretch: 112%;
+}
+
+.shelf {
+  display: grid;
+  gap: 10px;
+  margin-inline: calc(var(--gutter) * -1);
+}
+
+@media (min-width: 600px) {
+  .shelf {
+    margin-inline: 0;
+  }
+}
+
+.saved {
+  display: grid;
+  grid-template-columns: 72px 1fr;
+  gap: 16px;
+  align-items: center;
+  width: 100%;
+  padding: 22px 14px;
+  border: 0;
+  border-radius: 0;
+  color: #edf1f2;
+  text-align: left;
+}
+
+.saved img {
+  display: block;
+  width: 72px;
+  aspect-ratio: 4 / 5;
+  object-fit: cover;
+  background: var(--film-frame);
+}
+
+.saved-title {
+  display: block;
+  font-size: 18px;
+  font-weight: 700;
+  font-stretch: 106%;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.saved-meta {
+  display: block;
+  margin-top: 4px;
+  color: var(--edge);
+  font-size: 14px;
+  font-stretch: 87%;
+}
+
+.back {
+  margin: 0 0 6px;
+  padding-left: 0;
+}
+
 /* Board */
 
 .board {
@@ -225,17 +341,23 @@ a:focus-visible {
   }
 }
 
-.strip {
+.strip,
+.saved {
   position: relative;
+  background: var(--film);
+}
+
+.strip {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: 8px;
   padding: 20px 10px;
-  background: var(--film);
 }
 
 .strip::before,
-.strip::after {
+.strip::after,
+.saved::before,
+.saved::after {
   content: "";
   position: absolute;
   left: 8px;
@@ -246,11 +368,13 @@ a:focus-visible {
   opacity: 0.85;
 }
 
-.strip::before {
+.strip::before,
+.saved::before {
   top: 7px;
 }
 
-.strip::after {
+.strip::after,
+.saved::after {
   bottom: 7px;
 }
 
@@ -307,6 +431,26 @@ a:focus-visible {
 .actions {
   display: grid;
   gap: 10px;
+}
+
+.row {
+  display: grid;
+  grid-auto-columns: 1fr;
+  grid-auto-flow: column;
+  gap: 10px;
+}
+
+.row .primary {
+  margin-top: 0;
+}
+
+.danger {
+  justify-self: center;
+  color: var(--marker);
+}
+
+.dock-next {
+  margin-bottom: 12px;
 }
 
 .secondary {
@@ -413,6 +557,10 @@ a:focus-visible {
   font-size: 14px;
 }
 
+.saves .quiet {
+  justify-self: start;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .save path {
     animation: none;
@@ -422,4 +570,17 @@ a:focus-visible {
   .bar span {
     transition: none;
   }
+}
+
+/* Kept for screen readers, hidden on screen. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
 }

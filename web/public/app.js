@@ -1,8 +1,10 @@
 import { ZipWriter } from "./zip.js";
 
-const STORAGE_KEY = "pindowloader:passcode";
+const OLD_STORAGE_KEY = "pindowloader:passcode"; // where earlier versions kept the code
 const PART_LIMIT = 200 * 1024 * 1024; // start a new zip past about 200 MB
 const WORKERS = 6;
+const KEEP_BATCH = 12; // files per Save to Library request
+const KEEP_PARALLEL = 3;
 const EXTENSIONS = {
   "image/jpeg": "jpg",
   "image/png": "png",
@@ -33,23 +35,33 @@ const $ = (id) => document.getElementById(id);
 const els = {
   lock: $("lock"),
   lockForm: $("lock-form"),
-  passcodeInput: $("passcode"),
+  codeInput: $("passcode"),
   lockMessage: $("lock-message"),
   app: $("app"),
+  tabNew: $("tab-new"),
+  tabLibrary: $("tab-library"),
+  newView: $("new-view"),
   openForm: $("open-form"),
   link: $("link"),
   paste: $("paste"),
   open: $("open"),
   message: $("message"),
+  library: $("library"),
+  librarySummary: $("library-summary"),
+  shelf: $("shelf"),
   board: $("board"),
+  back: $("back"),
   title: $("board-title"),
   summary: $("board-summary"),
   sheet: $("sheet"),
   dock: $("dock"),
   dockNote: $("dock-note"),
+  openSaved: $("open-saved"),
   actions: $("actions"),
+  keep: $("keep"),
   photos: $("photos"),
   download: $("download"),
+  remove: $("remove"),
   progress: $("progress"),
   bar: $("bar-fill"),
   progressText: $("progress-text"),
@@ -61,36 +73,15 @@ const els = {
   saves: $("saves"),
 };
 
-const store = {
-  get() {
-    try {
-      return localStorage.getItem(STORAGE_KEY) || "";
-    } catch {
-      return "";
-    }
-  },
-  set(value) {
-    try {
-      localStorage.setItem(STORAGE_KEY, value);
-    } catch {
-      // private mode: the passcode is kept for this visit only
-    }
-  },
-  clear() {
-    try {
-      localStorage.removeItem(STORAGE_KEY);
-    } catch {
-      // nothing stored
-    }
-  },
-};
-
-let passcode = store.get();
-let pendingLink = ""; // a shared link waiting for the passcode
-let job = null; // the board on screen, once fully read
+let view = "new";
+let boardJob = null; // the Pinterest board opened on "New board"
+let savedJob = null; // the Library board being looked at
+let job = null; // whichever of the two is on screen
 let loading = null; // AbortController while reading a board
-let downloading = null; // AbortController while downloading
+let busy = null; // AbortController while saving or downloading
 let wakeLock = null;
+let pendingLink = ""; // a shared link waiting for the unlock
+let lastSavedKey = "";
 
 class ApiError extends Error {
   constructor(message, code) {
@@ -102,11 +93,19 @@ class ApiError extends Error {
 const pad = (n, width) => String(n).padStart(width, "0");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+const stopped = () => new DOMException("Stopped", "AbortError");
+const fileUrl = (path) => `/api/file?path=${encodeURIComponent(path)}`;
 
 function formatSize(bytes) {
   if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`;
   if (bytes >= 1e6) return `${Math.round(bytes / 1e6)} MB`;
   return `${Math.max(1, Math.round(bytes / 1e3))} KB`;
+}
+
+function formatDate(iso) {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" });
 }
 
 function safeName(text) {
@@ -123,15 +122,15 @@ function say(text, kind = "") {
   els.message.className = kind ? `message ${kind}` : "message";
 }
 
+// --- access --------------------------------------------------------------------
+
 function showLock(text = "") {
   loading?.abort();
-  downloading?.abort();
+  busy?.abort();
   els.app.hidden = true;
   els.dock.hidden = true;
   els.lock.hidden = false;
   els.lockMessage.textContent = text;
-  els.passcodeInput.value = "";
-  els.passcodeInput.focus();
 }
 
 function showApp() {
@@ -139,24 +138,18 @@ function showApp() {
   els.app.hidden = false;
 }
 
-function forgetPasscode() {
-  passcode = "";
-  store.clear();
-  showLock("That passcode didn't work. Enter it again.");
-}
-
-async function api(payload, signal) {
+async function post(url, payload, signal) {
   let res;
   try {
-    res = await fetch("/api/pinterest", {
+    res = await fetch(url, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-passcode": passcode },
+      headers: { "content-type": "application/json" },
       body: JSON.stringify(payload),
       signal,
     });
   } catch (err) {
     if (err.name === "AbortError") throw err;
-    throw new ApiError("Couldn't reach the downloader. Check your connection and try again.", "network");
+    throw new ApiError("Couldn't reach Pindowloader. Check your connection and try again.", "network");
   }
   let data = {};
   try {
@@ -164,17 +157,34 @@ async function api(payload, signal) {
   } catch {
     // not JSON; handled below
   }
-  if (res.status === 401) {
-    forgetPasscode();
-    throw new ApiError("Wrong passcode.", "bad_passcode");
+  if (res.status === 401 && data.code === "locked") {
+    showLock();
+    throw new ApiError(data.error || "This app is private.", "locked");
   }
   if (!res.ok) {
-    throw new ApiError(data.error || `The downloader answered with error ${res.status}. Try again.`, data.code || "server");
+    throw new ApiError(data.error || `Pindowloader answered with error ${res.status}. Try again.`, data.code || "server");
   }
   return data;
 }
 
-// --- contact sheet -----------------------------------------------------------
+const api = (payload, signal) => post("/api/pinterest", payload, signal);
+const library = (payload, signal) => post("/api/library", payload, signal);
+
+/** Trade the key for a long-lived "this device is mine" cookie. */
+async function unlockWith(key) {
+  try {
+    const res = await fetch("/api/pinterest", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "unlock", key }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+// --- contact sheet ----------------------------------------------------------------
 
 let strip = null;
 
@@ -194,7 +204,7 @@ function addFrame(pin, index) {
 
   const frame = document.createElement("a");
   frame.className = "frame";
-  frame.href = pin.media[0].url;
+  frame.href = pin.media[0].view || pin.media[0].url;
   frame.target = "_blank";
   frame.rel = "noopener noreferrer";
   frame.setAttribute(
@@ -229,6 +239,61 @@ function renumber(width) {
   });
 }
 
+function fileCount(target) {
+  return target.pins.reduce((n, pin) => n + pin.media.length, 0);
+}
+
+function describe(target) {
+  const files = fileCount(target);
+  if (target.source === "library") {
+    let text = `${plural(files, "picture", "pictures")}`;
+    if (target.bytes) text += ` (${formatSize(target.bytes)})`;
+    if (target.savedAt) text += `, saved ${formatDate(target.savedAt)}`;
+    if (target.owner) text += `, from ${target.owner}`;
+    return `${text}. They're in your cloud Library, not on this device.`;
+  }
+  let text = `${plural(target.pins.length, "pin", "pins")}, ${plural(files, "file", "files")}`;
+  if (target.owner) text += `, from ${target.owner}`;
+  text += ".";
+  if (target.repeats) text += " Pins that appear more than once are included once.";
+  return text;
+}
+
+function configureDock(target) {
+  const files = fileCount(target);
+  const fromLibrary = target.source === "library";
+  els.keep.hidden = fromLibrary;
+  els.keep.textContent = `Save ${plural(files, "picture", "pictures")} to Library`;
+  els.photos.hidden = !SAVE_TO_PHOTOS;
+  els.photos.textContent = "Save to Photos";
+  els.download.textContent = "Download zip";
+  els.remove.hidden = !fromLibrary;
+  // In the Library, taking pictures out is the main job.
+  els.photos.className = fromLibrary && SAVE_TO_PHOTOS ? "primary" : "secondary";
+  els.download.className = fromLibrary && !SAVE_TO_PHOTOS ? "primary" : "secondary";
+}
+
+/** Draw a board that's already loaded (switching tabs, opening from the Library). */
+function showJob(target) {
+  job = target;
+  resetSheet();
+  target.pins.forEach((pin, i) => addFrame(pin, i));
+  renumber(Math.max(2, String(target.pins.length).length));
+  els.title.textContent = target.title;
+  els.summary.textContent = describe(target);
+  els.back.hidden = target.source !== "library";
+  els.board.hidden = false;
+  resetDock();
+  configureDock(target);
+  els.dock.hidden = false;
+}
+
+function hideJob() {
+  job = null;
+  els.board.hidden = true;
+  els.dock.hidden = true;
+}
+
 function addPins(target, pins) {
   for (const pin of pins) {
     if (!pin.media?.length) continue;
@@ -254,19 +319,6 @@ async function readFeed(target, kind, id, signal) {
   } while (bookmark);
 }
 
-function fileCount(target) {
-  return target.pins.reduce((n, pin) => n + pin.media.length, 0);
-}
-
-function describe(target) {
-  const files = fileCount(target);
-  let text = `${plural(target.pins.length, "pin", "pins")}, ${plural(files, "file", "files")}`;
-  if (target.owner) text += `, from ${target.owner}`;
-  text += ".";
-  if (target.repeats) text += " Pins that appear more than once are included once.";
-  return text;
-}
-
 async function openBoard(link) {
   link = String(link || "").trim();
   if (!link) {
@@ -274,23 +326,27 @@ async function openBoard(link) {
     els.link.focus();
     return;
   }
-  downloading?.abort();
+  if (busy) {
+    say("Wait for the current save to finish, or tap Stop.", "error");
+    return;
+  }
   loading?.abort();
   const controller = new AbortController();
   loading = controller;
   const { signal } = controller;
 
-  job = null;
+  boardJob = null;
+  hideJob();
   resetSheet();
   resetDock();
-  els.board.hidden = true;
-  els.dock.hidden = true;
   els.open.disabled = true;
   say("Opening board…");
 
-  const target = { pins: [], seen: new Set(), repeats: 0, title: "", owner: "" };
+  const target = { source: "pinterest", pins: [], seen: new Set(), repeats: 0, title: "", owner: "", key: "", sourceUrl: "" };
   try {
     const opened = await api({ action: "open", url: link }, signal);
+    target.key = opened.key;
+    target.sourceUrl = opened.source;
     if (opened.kind === "pin") {
       target.title = opened.pins[0]?.title || "Pinterest pin";
     } else {
@@ -299,8 +355,10 @@ async function openBoard(link) {
         ? `${opened.board.name} – ${opened.section.title}`
         : opened.board.name;
     }
+    job = target;
     els.title.textContent = target.title;
     els.summary.textContent = "";
+    els.back.hidden = true;
     els.board.hidden = false;
 
     if (opened.kind === "pin") {
@@ -323,24 +381,16 @@ async function openBoard(link) {
       say("This board has no images to download.", "error");
       return;
     }
-    job = target;
+    boardJob = target;
     document.body.classList.add("has-board"); // the how-to hint has done its job
     renumber(Math.max(2, String(target.pins.length).length));
     els.summary.textContent = describe(target);
     say("");
-    const files = fileCount(target);
-    if (SAVE_TO_PHOTOS) {
-      els.photos.hidden = false;
-      els.photos.textContent = `Save all ${files} to Photos`;
-      els.download.className = "secondary";
-      els.download.textContent = "Download as a zip instead";
-    } else {
-      els.download.textContent = `Download all ${plural(files, "file", "files")}`;
-    }
-    els.dock.hidden = false;
+    configureDock(target);
+    if (view === "new") els.dock.hidden = false;
   } catch (err) {
     if (err.name === "AbortError") return;
-    if (err.code !== "bad_passcode") say(err.message, "error");
+    if (err.code !== "locked") say(err.message, "error");
     if (!target.pins.length) els.board.hidden = true;
   } finally {
     if (loading === controller) {
@@ -350,7 +400,122 @@ async function openBoard(link) {
   }
 }
 
-// --- download ----------------------------------------------------------------
+// --- tabs and the Library ------------------------------------------------------------
+
+function markTab(name) {
+  view = name;
+  els.tabNew.toggleAttribute("aria-current", false);
+  els.tabLibrary.toggleAttribute("aria-current", false);
+  (name === "new" ? els.tabNew : els.tabLibrary).setAttribute("aria-current", "page");
+  els.newView.hidden = name !== "new";
+  els.library.hidden = true;
+}
+
+function switchTo(name) {
+  if (busy) {
+    showDockNote("Wait for this to finish, or tap Stop first.");
+    return;
+  }
+  if (name !== "new" && loading) {
+    loading.abort(); // leaving a board half-read: drop it
+    loading = null;
+    els.open.disabled = false;
+    say("");
+  }
+  markTab(name);
+  if (name === "new") {
+    if (boardJob) showJob(boardJob);
+    else hideJob();
+  } else if (savedJob) {
+    showJob(savedJob);
+  } else {
+    hideJob();
+    showShelf();
+  }
+}
+
+function savedEntry(board) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "saved";
+  const img = document.createElement("img");
+  img.alt = "";
+  img.loading = "lazy";
+  if (board.cover) img.src = fileUrl(board.cover);
+  const text = document.createElement("span");
+  text.className = "saved-text";
+  const title = document.createElement("span");
+  title.className = "saved-title";
+  title.textContent = board.title;
+  const meta = document.createElement("span");
+  meta.className = "saved-meta";
+  meta.textContent = `${plural(board.count, "picture", "pictures")}, saved ${formatDate(board.savedAt)}`;
+  text.append(title, meta);
+  button.append(img, text);
+  button.addEventListener("click", () => openSaved(board.key));
+  return button;
+}
+
+async function showShelf(note = "") {
+  savedJob = null;
+  hideJob();
+  els.library.hidden = false;
+  els.shelf.replaceChildren();
+  els.librarySummary.textContent = "Loading your Library…";
+  try {
+    const { boards } = await library({ action: "list" });
+    if (view !== "library") return;
+    if (!boards.length) {
+      els.librarySummary.textContent = `${note}Nothing saved yet. Open a board on New board and tap Save to Library.`;
+      return;
+    }
+    const files = boards.reduce((n, b) => n + (b.count || 0), 0);
+    const bytes = boards.reduce((n, b) => n + (b.bytes || 0), 0);
+    els.librarySummary.textContent =
+      `${note}${plural(boards.length, "board", "boards")}, ${plural(files, "picture", "pictures")}` +
+      `${bytes ? `, ${formatSize(bytes)}` : ""} in your cloud Library.`;
+    els.shelf.append(...boards.map(savedEntry));
+  } catch (err) {
+    if (err.code !== "locked") els.librarySummary.textContent = err.message;
+  }
+}
+
+async function openSaved(key) {
+  els.librarySummary.textContent = "Opening…";
+  try {
+    const manifest = await library({ action: "board", key });
+    savedJob = {
+      source: "library",
+      key,
+      title: manifest.title,
+      owner: manifest.owner,
+      sourceUrl: manifest.source,
+      savedAt: manifest.savedAt,
+      bytes: manifest.bytes,
+      pins: manifest.pins.map((pin) => ({
+        title: pin.title,
+        thumb: fileUrl(pin.files[0].thumb || pin.files[0].path),
+        media: pin.files.map((f) => ({
+          url: fileUrl(f.path),
+          kind: String(f.type).startsWith("video/") ? "video" : "image",
+          name: f.name,
+        })),
+      })),
+    };
+    els.library.hidden = true;
+    showJob(savedJob);
+    window.scrollTo(0, 0);
+  } catch (err) {
+    if (err.code !== "locked") els.librarySummary.textContent = err.message;
+  }
+}
+
+// --- files, progress and the dock ------------------------------------------------------
+
+function showDockNote(text) {
+  els.dockNote.textContent = text;
+  els.dockNote.hidden = false;
+}
 
 function resetDock() {
   els.progress.hidden = true;
@@ -358,20 +523,51 @@ function resetDock() {
   els.saves.hidden = true;
   els.saves.replaceChildren();
   els.dockNote.hidden = true;
+  els.openSaved.hidden = true;
   els.actions.hidden = false;
   els.bar.style.width = "0%";
 }
 
-/** Every file of the board in order, named by position: "Pin 07 - 03". */
+function beginTask() {
+  const controller = new AbortController();
+  busy = controller;
+  els.actions.hidden = true;
+  els.dockNote.hidden = true;
+  els.openSaved.hidden = true;
+  els.saves.hidden = true;
+  els.share.hidden = true;
+  els.progress.hidden = false;
+  els.bar.style.width = "0%";
+  els.open.disabled = true;
+  say("");
+  return controller;
+}
+
+async function endTask(controller) {
+  await keepAwake(false);
+  if (busy === controller) busy = null;
+  els.open.disabled = false;
+}
+
+function progress(done, total, text) {
+  els.bar.style.width = `${total ? (done / total) * 100 : 0}%`;
+  els.progressText.textContent = text;
+}
+
+/** Every file of a board in order, named by position: "Pin 07 - 03". */
 function buildFiles(current) {
   const width = Math.max(2, String(current.pins.length).length);
   const files = [];
   current.pins.forEach((pin, i) => {
     pin.media.forEach((media, j) => {
       files.push({
+        pin: i,
+        slide: j,
         url: media.url,
+        src: current.source === "library" ? media.url : `/api/image?u=${encodeURIComponent(media.url)}`,
         ext: media.kind === "video" ? "mp4" : "jpg",
         base: `Pin ${pad(i + 1, width)}${pin.media.length > 1 ? ` - ${pad(j + 1, 2)}` : ""}`,
+        store: `p${pad(i + 1, 4)}-${pad(j + 1, 2)}`,
       });
     });
   });
@@ -379,22 +575,19 @@ function buildFiles(current) {
 }
 
 const extensionOf = (url) =>
-  ((url || "").match(/\.(jpe?g|png|webp|gif|mp4)(?:$|\?)/i)?.[1] || "").toLowerCase().replace("jpeg", "jpg");
+  ((url || "").match(/\.(jpe?g|png|webp|gif|mp4)(?:$|\?|&)/i)?.[1] || "").toLowerCase().replace("jpeg", "jpg");
 
 async function fetchFile(file, signal) {
   for (let attempt = 1; ; attempt++) {
     let res;
     try {
-      res = await fetch(`/api/image?u=${encodeURIComponent(file.url)}`, {
-        headers: { "x-passcode": passcode },
-        signal,
-      });
+      res = await fetch(file.src, { signal });
     } catch (err) {
       if (err.name === "AbortError" || attempt >= 3) throw err;
       await sleep(700 * attempt);
       continue;
     }
-    if (res.status === 401) throw new ApiError("Wrong passcode.", "bad_passcode");
+    if (res.status === 401) throw new ApiError("This app is private.", "locked");
     if (res.ok) {
       const data = new Uint8Array(await res.arrayBuffer());
       const type = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
@@ -443,6 +636,90 @@ function ring() {
   return svg;
 }
 
+// --- Save to Library ----------------------------------------------------------------------
+
+async function saveToLibrary() {
+  if (!job || job.source !== "pinterest" || busy) return;
+  const current = job;
+  const files = buildFiles(current);
+  const controller = beginTask();
+  const { signal } = controller;
+  await keepAwake(true);
+
+  const saved = new Map();
+  let failed = 0;
+  let done = 0;
+  let next = 0;
+  let outcome = "done";
+  let problem = "";
+  const update = () =>
+    progress(done, files.length, `Saving to your Library: ${done} of ${files.length}. Keep this page open.`);
+  update();
+
+  try {
+    await library({ action: "start", key: current.key }, signal);
+    async function worker() {
+      while (next < files.length) {
+        if (signal.aborted) throw stopped();
+        const batch = files.slice(next, next + KEEP_BATCH);
+        next += batch.length;
+        const res = await library(
+          { action: "save", key: current.key, items: batch.map((f) => ({ url: f.url, file: f.store })) },
+          signal,
+        );
+        for (const item of res.saved) saved.set(item.file, item);
+        failed += res.failed.length;
+        done += batch.length;
+        update();
+      }
+    }
+    await Promise.all(Array.from({ length: KEEP_PARALLEL }, worker));
+    if (!saved.size) throw new ApiError("Pinterest wouldn't give out any of these pictures.", "empty");
+
+    progress(done, files.length, "Finishing up…");
+    const byPin = current.pins.map((pin) => ({ title: pin.title, files: [] }));
+    for (const f of files) {
+      const item = saved.get(f.store);
+      if (!item) continue;
+      byPin[f.pin].files.push({
+        name: `${f.base}.${item.path.split(".").pop()}`,
+        path: item.path,
+        thumb: item.thumb,
+        type: item.type,
+        size: item.size,
+      });
+    }
+    await library(
+      { action: "finish", key: current.key, title: current.title, owner: current.owner, source: current.sourceUrl, pins: byPin },
+      signal,
+    );
+  } catch (err) {
+    outcome = err.code === "locked" ? "locked" : err.name === "AbortError" ? "stopped" : "error";
+    problem = err.message;
+    controller.abort();
+  } finally {
+    await endTask(controller);
+  }
+
+  if (outcome === "locked") return;
+  resetDock();
+  if (outcome === "stopped") {
+    showDockNote("Stopped. Nothing was added to your Library.");
+  } else if (outcome === "error") {
+    showDockNote(`${problem} Nothing was added to your Library.`);
+  } else {
+    lastSavedKey = current.key;
+    savedJob = null;
+    showDockNote(
+      `Saved to your Library: ${plural(saved.size, "picture", "pictures")}.` +
+        (failed ? ` ${plural(failed, "file", "files")} couldn't be saved.` : ""),
+    );
+    els.openSaved.hidden = false;
+  }
+}
+
+// --- zip -------------------------------------------------------------------------------
+
 function saveBlob(blob, name) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -476,28 +753,25 @@ function showSaves(blobs, folder, saved, missing) {
   hint.className = "save-hint";
   hint.textContent =
     (missing
-      ? `${plural(saved, "file is", "files are")} in the zip; missing.txt lists the ${plural(missing, "file", "files")} Pinterest refused. `
+      ? `${plural(saved, "file is", "files are")} in the zip; missing.txt lists the ${plural(missing, "file", "files")} that failed. `
       : `All ${plural(saved, "file is", "files are")} in the zip. `) +
     "On iPhone it lands in Files, under Downloads: tap it there to unzip.";
-  els.saves.append(hint);
+  const done = document.createElement("button");
+  done.type = "button";
+  done.className = "quiet";
+  done.textContent = "Done";
+  done.addEventListener("click", resetDock);
+  els.saves.append(hint, done);
   els.saves.hidden = false;
 }
 
 async function downloadAll() {
-  if (!job || downloading) return;
+  if (!job || busy) return;
   const current = job;
   const folder = safeName(current.title);
-  const files = buildFiles(current).map((file) => ({ ...file, name: `${folder}/${file.base}` }));
-
-  const controller = new AbortController();
-  downloading = controller;
+  const files = buildFiles(current);
+  const controller = beginTask();
   const { signal } = controller;
-  els.actions.hidden = true;
-  els.dockNote.hidden = true;
-  els.saves.hidden = true;
-  els.progress.hidden = false;
-  els.open.disabled = true;
-  say("");
   await keepAwake(true);
 
   const blobs = [];
@@ -506,12 +780,9 @@ async function downloadAll() {
   let done = 0;
   let bytes = 0;
   let next = 0;
-  let passcodeRejected = false;
-
-  const update = () => {
-    els.bar.style.width = `${(done / files.length) * 100}%`;
-    els.progressText.textContent = `Downloading ${done} of ${files.length} (${formatSize(bytes)}). Keep this page open.`;
-  };
+  let locked = false;
+  const update = () =>
+    progress(done, files.length, `Downloading ${done} of ${files.length} (${formatSize(bytes)}). Keep this page open.`);
   update();
 
   async function worker() {
@@ -524,16 +795,16 @@ async function downloadAll() {
           blobs.push(zip.finish());
           zip = new ZipWriter();
         }
-        zip.add(`${file.name}.${ext}`, data);
+        zip.add(`${folder}/${file.base}.${ext}`, data);
         bytes += data.length;
       } catch (err) {
         if (signal.aborted) return;
-        if (err.code === "bad_passcode") {
-          passcodeRejected = true;
+        if (err.code === "locked") {
+          locked = true;
           controller.abort();
           return;
         }
-        missing.push(`${file.name}: ${file.url} (${err.message})`);
+        missing.push(`${file.base}: ${file.url} (${err.message})`);
       }
       done++;
       update();
@@ -543,18 +814,16 @@ async function downloadAll() {
   try {
     await Promise.all(Array.from({ length: Math.min(WORKERS, files.length) }, worker));
   } finally {
-    await keepAwake(false);
-    if (downloading === controller) downloading = null;
-    els.open.disabled = false;
+    await endTask(controller);
   }
 
-  if (passcodeRejected) {
-    forgetPasscode();
+  if (locked) {
+    showLock();
     return;
   }
   if (signal.aborted) {
     resetDock();
-    say("Download stopped.");
+    showDockNote("Download stopped.");
     return;
   }
   if (missing.length) {
@@ -566,19 +835,7 @@ async function downloadAll() {
   showSaves(blobs, folder, files.length - missing.length, missing.length);
 }
 
-// --- save to Photos (iPhone) ---------------------------------------------------
-
-const stopped = () => new DOMException("Stopped", "AbortError");
-
-function showDockNote(text) {
-  els.dockNote.textContent = text;
-  els.dockNote.hidden = false;
-}
-
-function showPhotoProgress(run) {
-  els.bar.style.width = `${(run.fetched / run.files.length) * 100}%`;
-  els.progressText.textContent = `Getting photos: ${run.fetched} of ${run.files.length}. Keep this page open.`;
-}
+// --- save to Photos (iPhone) ---------------------------------------------------------------
 
 /** Fetch the next group in board order; a big group stops early to stay light. */
 async function fetchGroup(run, signal) {
@@ -600,11 +857,11 @@ async function fetchGroup(run, signal) {
         if (bytes >= PHOTO_GROUP_BYTES) stopAt = cursor; // finish what's in flight, start nothing new
       } catch (err) {
         if (signal.aborted) return;
-        if (err.code === "bad_passcode") throw err;
+        if (err.code === "locked") throw err;
         run.missing++;
       }
       run.fetched++;
-      showPhotoProgress(run);
+      progress(run.fetched, run.files.length, `Getting photos: ${run.fetched} of ${run.files.length}. Keep this page open.`);
     }
   }
   await Promise.all(Array.from({ length: WORKERS }, worker));
@@ -659,19 +916,11 @@ function offerGroup(items, note, signal) {
 }
 
 async function saveToPhotos() {
-  if (!job || downloading) return;
+  if (!job || busy) return;
   const run = { files: buildFiles(job), next: 0, fetched: 0, saved: 0, missing: 0 };
-  const controller = new AbortController();
-  downloading = controller;
+  const controller = beginTask();
   const { signal } = controller;
-  els.actions.hidden = true;
-  els.dockNote.hidden = true;
-  els.saves.hidden = true;
-  els.share.hidden = true;
-  els.progress.hidden = false;
-  els.open.disabled = true;
-  say("");
-  showPhotoProgress(run);
+  progress(0, run.files.length, `Getting photos: 0 of ${run.files.length}. Keep this page open.`);
   await keepAwake(true);
 
   let outcome = "done";
@@ -679,7 +928,6 @@ async function saveToPhotos() {
     while (run.next < run.files.length) {
       els.share.hidden = true;
       els.progress.hidden = false;
-      showPhotoProgress(run);
       const queue = [await fetchGroup(run, signal)].filter((group) => group.length);
       let note = "";
       while (queue.length) {
@@ -699,17 +947,15 @@ async function saveToPhotos() {
       }
     }
   } catch (err) {
-    outcome = err.code === "bad_passcode" ? "passcode" : err.name === "AbortError" ? "stopped" : "error";
+    outcome = err.code === "locked" ? "locked" : err.name === "AbortError" ? "stopped" : "error";
     controller.abort();
     if (outcome === "error") console.error(err);
   } finally {
-    await keepAwake(false);
-    if (downloading === controller) downloading = null;
-    els.open.disabled = false;
+    await endTask(controller);
   }
 
-  if (outcome === "passcode") {
-    forgetPasscode();
+  if (outcome === "locked") {
+    showLock();
     return;
   }
   resetDock();
@@ -724,32 +970,45 @@ async function saveToPhotos() {
   }
 }
 
-// --- wiring ------------------------------------------------------------------
+// --- delete from Library ---------------------------------------------------------------------
+
+async function removeSaved() {
+  if (!job || job.source !== "library" || busy) return;
+  const target = job;
+  const files = fileCount(target);
+  if (!confirm(`Delete “${target.title}” from your Library? Its ${plural(files, "picture", "pictures")} will be removed from the cloud.`)) {
+    return;
+  }
+  els.remove.disabled = true;
+  try {
+    await library({ action: "delete", key: target.key });
+    savedJob = null;
+    if (boardJob?.key === target.key) lastSavedKey = "";
+    await showShelf(`Deleted “${target.title}”. `);
+  } catch (err) {
+    if (err.code !== "locked") showDockNote(err.message);
+  } finally {
+    els.remove.disabled = false;
+  }
+}
+
+// --- wiring -------------------------------------------------------------------------------------
 
 els.lockForm.addEventListener("submit", async (event) => {
   event.preventDefault();
-  const value = els.passcodeInput.value.trim();
+  const value = els.codeInput.value.trim();
   if (!value) {
-    els.lockMessage.textContent = "Enter the passcode.";
+    els.lockMessage.textContent = "Enter the code.";
     return;
   }
-  passcode = value;
   els.lockMessage.textContent = "Checking…";
-  try {
-    await api({ action: "ping" });
-    store.set(value);
-    els.lockMessage.textContent = "";
-    showApp();
-    if (pendingLink) {
-      els.link.value = pendingLink;
-      openBoard(pendingLink);
-      pendingLink = "";
-    } else {
-      els.link.focus();
-    }
-  } catch (err) {
-    if (err.code !== "bad_passcode") els.lockMessage.textContent = err.message;
+  if (!(await unlockWith(value))) {
+    els.lockMessage.textContent = "That code doesn't match.";
+    return;
   }
+  els.codeInput.value = "";
+  els.lockMessage.textContent = "";
+  enterApp();
 });
 
 els.openForm.addEventListener("submit", (event) => {
@@ -775,34 +1034,72 @@ if (navigator.clipboard?.readText) {
   els.paste.hidden = true;
 }
 
+els.tabNew.addEventListener("click", () => switchTo("new"));
+els.tabLibrary.addEventListener("click", () => switchTo("library"));
+els.back.addEventListener("click", () => {
+  if (busy) return;
+  showShelf();
+});
+els.keep.addEventListener("click", saveToLibrary);
 els.download.addEventListener("click", downloadAll);
 els.photos.addEventListener("click", saveToPhotos);
-els.stop.addEventListener("click", () => downloading?.abort());
-els.shareStop.addEventListener("click", () => downloading?.abort());
+els.remove.addEventListener("click", removeSaved);
+els.openSaved.addEventListener("click", async () => {
+  if (busy || !lastSavedKey) return;
+  markTab("library");
+  hideJob();
+  await openSaved(lastSavedKey);
+});
+els.stop.addEventListener("click", () => busy?.abort());
+els.shareStop.addEventListener("click", () => busy?.abort());
 
-function start() {
-  // A link like https://…/#key=PASSCODE sets the passcode once, then the key leaves the address bar.
-  const fromLink = new URLSearchParams(location.hash.slice(1)).get("key");
-  if (fromLink) {
-    passcode = fromLink;
-    store.set(fromLink);
-    history.replaceState(null, "", location.pathname + location.search);
+function enterApp() {
+  showApp();
+  switchTo("new");
+  if (pendingLink) {
+    els.link.value = pendingLink;
+    openBoard(pendingLink);
+    pendingLink = "";
   }
+}
+
+async function start() {
+  // A personal link (…/#key=…) remembers this device, then the key leaves the address bar.
+  const fromLink = new URLSearchParams(location.hash.slice(1)).get("key");
+  if (fromLink) history.replaceState(null, "", location.pathname + location.search);
   // Android's share sheet (and links like ?url=…) can hand over a board link.
   const query = new URLSearchParams(location.search);
-  const shared = query.get("url") || query.get("text") || "";
-  if (shared) history.replaceState(null, "", location.pathname);
+  pendingLink = query.get("url") || query.get("text") || "";
+  if (pendingLink) history.replaceState(null, "", location.pathname);
 
-  if (!passcode) {
-    pendingLink = shared;
-    showLock();
-    return;
+  let saved = "";
+  try {
+    saved = localStorage.getItem(OLD_STORAGE_KEY) || "";
+  } catch {
+    saved = "";
   }
-  showApp();
-  if (shared) {
-    els.link.value = shared;
-    openBoard(shared);
+  const key = fromLink || saved;
+  if (key) {
+    const ok = await unlockWith(key);
+    if (ok || saved) {
+      try {
+        localStorage.removeItem(OLD_STORAGE_KEY); // the cookie takes over from here
+      } catch {
+        // nothing stored
+      }
+    }
   }
+
+  try {
+    await api({ action: "ping" });
+  } catch (err) {
+    if (err.code === "locked") {
+      showLock(fromLink ? "That link didn't work. Check it, or use the code." : "");
+      return;
+    }
+    // Offline or a hiccup: show the app; the next action will explain.
+  }
+  enterApp();
 }
 
 start();

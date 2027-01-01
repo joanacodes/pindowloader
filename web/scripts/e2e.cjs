@@ -17,13 +17,16 @@ const [, , base, passcode, link, out] = process.argv;
   page.on("pageerror", (e) => problems.push(`page error: ${e.message}`));
   page.on("console", (m) => m.type() === "error" && problems.push(`console: ${m.text()}`));
 
-  // 1. Lock screen: a wrong passcode is refused, the right one unlocks.
+  // 1. A stranger sees the private page; a wrong code is refused, the right one unlocks.
   await page.goto(base);
   await page.locator("#lock").waitFor();
-  await page.fill("#passcode", "wrong-passcode");
+  console.log("private page:", await page.textContent("#lock-title"), "| password box visible:", await page.locator("#passcode").isVisible());
+  await page.screenshot({ path: join(out, "0-private.png") });
+  await page.click(".code-entry summary");
+  await page.fill("#passcode", "wrong-code");
   await page.click("#lock button[type=submit]");
-  await page.waitForFunction(() => document.querySelector("#lock-message").textContent.includes("didn't work"));
-  console.log("wrong passcode refused:", await page.textContent("#lock-message"));
+  await page.waitForFunction(() => document.querySelector("#lock-message").textContent.includes("doesn't match"));
+  console.log("wrong code refused:", await page.textContent("#lock-message"));
   await page.fill("#passcode", passcode);
   await page.click("#lock button[type=submit]");
   await page.locator("#app").waitFor();

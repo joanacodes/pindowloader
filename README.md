@@ -92,9 +92,9 @@ was wrong (bad option, or not a Pinterest URL).
 
 ## On your phone
 
-The `web/` folder holds a private web page that does the same job from a
-phone: paste a board link, tap **Download all**, save the zip. See
-[web/README.md](web/README.md).
+The `web/` folder holds a private web app that does the same job from a
+phone: paste a board link, then keep the pictures in your own cloud Library,
+send them to Photos, or download a zip. See [web/README.md](web/README.md).
 
 ## Use responsibly
 

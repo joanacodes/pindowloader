@@ -7,6 +7,9 @@
     "dev": "node dev-server.js"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@vercel/blob": "^3.0.1"
   }
 }

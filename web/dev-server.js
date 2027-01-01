@@ -1,10 +1,12 @@
-// Local server for trying the app: serves public/ and the two API routes.
+// Local server for trying the app: serves public/ and the API routes.
 // Usage: PASSCODE=something NODE_USE_ENV_PROXY=1 node dev-server.js [port]
+// PD_FAKE_BLOB=1 keeps the Library in memory instead of Vercel Blob.
 import http from "node:http";
 import { readFile } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
-import { handleApi, handleImage } from "./lib/handlers.js";
+import { handleApi, handleFile, handleImage } from "./lib/handlers.js";
+import { handleLibrary } from "./lib/library.js";
 
 const PUBLIC = fileURLToPath(new URL("./public/", import.meta.url));
 const PORT = Number(process.argv[2] || process.env.PORT || 8787);
@@ -19,6 +21,19 @@ const TYPES = {
   ".woff2": "font/woff2",
   ".txt": "text/plain; charset=utf-8",
 };
+
+let blob = null;
+if (process.env.PD_FAKE_BLOB === "1") {
+  const { createFakeBlob } = await import("./lib/fake-blob.js");
+  blob = createFakeBlob();
+  console.log("Library: in memory");
+} else {
+  try {
+    blob = await import("@vercel/blob");
+  } catch {
+    console.log("Library: off (install @vercel/blob or set PD_FAKE_BLOB=1)");
+  }
+}
 
 async function toWebRequest(req) {
   const url = `http://${req.headers.host}${req.url}`;
@@ -39,12 +54,18 @@ async function send(res, response) {
   res.end();
 }
 
+const routes = {
+  "/api/pinterest": (request) => handleApi(request, env),
+  "/api/image": (request) => handleImage(request, env),
+  "/api/library": (request) => handleLibrary(request, env, { blob }),
+  "/api/file": (request) => handleFile(request, env, blob),
+};
+
 http
   .createServer(async (req, res) => {
     try {
       const path = new URL(req.url, "http://localhost").pathname;
-      if (path === "/api/pinterest") return await send(res, await handleApi(await toWebRequest(req), env));
-      if (path === "/api/image") return await send(res, await handleImage(await toWebRequest(req), env));
+      if (routes[path]) return await send(res, await routes[path](await toWebRequest(req)));
 
       const file = normalize(join(PUBLIC, path === "/" ? "index.html" : path));
       if (!file.startsWith(PUBLIC)) throw Object.assign(new Error("outside"), { code: "ENOENT" });
