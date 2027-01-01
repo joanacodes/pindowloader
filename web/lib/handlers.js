@@ -184,10 +184,13 @@ export async function handleImage(request, env, fetchImpl = fetch) {
   return new Response(found.response.body, { status: 200, headers });
 }
 
-/** Library paths look like library/<board>/<file> or library/<board>/thumbs/<file>. */
+/**
+ * Library paths look like library/<board>/<save>/<file> or .../<save>/thumbs/<file>
+ * (boards saved before saves had their own folder have no <save> part).
+ */
 export function isLibraryPath(path) {
   return typeof path === "string" && !path.includes("..") &&
-    /^library\/[a-z0-9._-]+\/(?:thumbs\/)?[\w.-]+$/.test(path);
+    /^library\/[a-z0-9._-]+\/(?:[a-z0-9]{6,32}\/)?(?:thumbs\/)?[\w.-]+$/.test(path);
 }
 
 /** GET /api/file?path=library/...  streams one saved file from private storage. */

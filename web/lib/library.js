@@ -1,5 +1,10 @@
 // The Library: boards saved to private cloud storage (Vercel Blob).
-// Layout: library/<board>/board.json, library/<board>/<file>, library/<board>/thumbs/<file>.
+//
+// Every save goes into its own folder, and file names are never reused:
+//   library/<board>/<save>/board.json, .../<save>/p0001-01.jpg, .../<save>/thumbs/p0001-01.jpg
+// Blob storage can keep serving a replaced or deleted file for a while, so
+// writing to fresh names means nobody ever reads a stale copy. Older saves of
+// a board are removed only once a new save has finished.
 // `blob` is @vercel/blob (or the in-memory stand-in from fake-blob.js).
 import { USER_AGENT } from "./pinterest.js";
 import { fetchMedia, isMediaUrl, thumbnailFor, extensionFor } from "./media.js";
@@ -11,13 +16,22 @@ const SAVE_CONCURRENCY = 4;
 const MAX_FILES = 10000;
 
 const validKey = (key) => typeof key === "string" && /^[a-z0-9._-]{1,120}$/.test(key);
+const validSave = (id) => typeof id === "string" && /^[a-z0-9]{6,32}$/.test(id);
 const validFile = (name) => typeof name === "string" && /^[\w.-]{1,80}$/.test(name);
+const newSaveId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8).padEnd(6, "0");
+const boardPrefix = (key) => `${ROOT}${key}/`;
+const savePrefix = (key, id) => `${ROOT}${key}/${id}/`;
 
 class BadRequest extends Error {}
 
 function requireKey(key) {
   if (!validKey(key)) throw new BadRequest("Missing or invalid board.");
   return key;
+}
+
+function requireSave(id) {
+  if (!validSave(id)) throw new BadRequest("Missing or invalid save.");
+  return id;
 }
 
 async function listAll(blob, prefix) {
@@ -31,18 +45,25 @@ async function listAll(blob, prefix) {
   return blobs;
 }
 
-async function deleteBoard(blob, key) {
-  const blobs = await listAll(blob, `${ROOT}${key}/`);
+async function deleteAll(blob, blobs) {
   for (let i = 0; i < blobs.length; i += 100) {
     await blob.del(blobs.slice(i, i + 100).map((b) => b.url));
   }
   return blobs.length;
 }
 
-async function readManifest(blob, key) {
-  const result = await blob.get(`${ROOT}${key}/board.json`, { access: "private" });
-  if (!result || result.statusCode !== 200 || !result.stream) return null;
-  return JSON.parse(await new Response(result.stream).text());
+/** The newest finished save of a board, or null. */
+async function latestManifest(blob, key) {
+  const manifests = (await listAll(blob, boardPrefix(key)))
+    .filter((b) => b.pathname.endsWith("/board.json"))
+    .sort((a, b) => new Date(b.uploadedAt).getTime() - new Date(a.uploadedAt).getTime());
+  for (const entry of manifests) {
+    const result = await blob.get(entry.pathname, { access: "private" });
+    if (result && result.statusCode === 200 && result.stream) {
+      return JSON.parse(await new Response(result.stream).text());
+    }
+  }
+  return null;
 }
 
 const summarize = (m) => ({
@@ -64,8 +85,8 @@ async function listBoards(blob) {
       const key = folder.slice(ROOT.length).replace(/\/$/, "");
       if (!validKey(key)) return;
       try {
-        const manifest = await readManifest(blob, key);
-        if (manifest) boards.push(summarize(manifest)); // boards without board.json were interrupted
+        const manifest = await latestManifest(blob, key);
+        if (manifest) boards.push(summarize(manifest)); // a folder without board.json is an unfinished save
       } catch (err) {
         console.error(`library: unreadable board ${key}`, err);
       }
@@ -77,13 +98,13 @@ async function listBoards(blob) {
 const asBuffer = (arrayBuffer) =>
   typeof Buffer !== "undefined" ? Buffer.from(arrayBuffer) : new Uint8Array(arrayBuffer);
 
-async function saveOne(blob, key, item, fetchImpl) {
+async function saveOne(blob, prefix, item, fetchImpl) {
   const found = await fetchMedia(item.url, fetchImpl);
   if (!found) throw new Error("Pinterest wouldn't give out this file");
   const data = asBuffer(await found.response.arrayBuffer());
   const contentType = (found.response.headers.get("content-type") || "application/octet-stream").split(";")[0].trim();
-  const path = `${ROOT}${key}/${item.file}.${extensionFor(contentType, found.source)}`;
-  await blob.put(path, data, { access: "private", contentType, allowOverwrite: true });
+  const path = `${prefix}${item.file}.${extensionFor(contentType, found.source)}`;
+  await blob.put(path, data, { access: "private", contentType });
 
   // A small preview keeps the Library quick to browse; the original stands in if there isn't one.
   let thumb = null;
@@ -92,12 +113,8 @@ async function saveOne(blob, key, item, fetchImpl) {
     try {
       const res = await fetchImpl(preview, { headers: { "User-Agent": USER_AGENT } });
       if (res.ok) {
-        thumb = `${ROOT}${key}/thumbs/${item.file}.jpg`;
-        await blob.put(thumb, asBuffer(await res.arrayBuffer()), {
-          access: "private",
-          contentType: "image/jpeg",
-          allowOverwrite: true,
-        });
+        thumb = `${prefix}thumbs/${item.file}.jpg`;
+        await blob.put(thumb, asBuffer(await res.arrayBuffer()), { access: "private", contentType: "image/jpeg" });
       }
     } catch {
       thumb = null;
@@ -106,7 +123,7 @@ async function saveOne(blob, key, item, fetchImpl) {
   return { file: item.file, path, thumb, type: contentType, size: data.length };
 }
 
-async function saveItems(blob, key, items, fetchImpl) {
+async function saveItems(blob, prefix, items, fetchImpl) {
   const saved = [];
   const failed = [];
   let next = 0;
@@ -114,7 +131,7 @@ async function saveItems(blob, key, items, fetchImpl) {
     while (next < items.length) {
       const item = items[next++];
       try {
-        saved.push(await saveOne(blob, key, item, fetchImpl));
+        saved.push(await saveOne(blob, prefix, item, fetchImpl));
       } catch (err) {
         failed.push({ file: item.file, error: err.message || "couldn't be saved" });
       }
@@ -124,9 +141,9 @@ async function saveItems(blob, key, items, fetchImpl) {
   return { saved, failed };
 }
 
-function buildManifest(body, key) {
-  const prefix = `${ROOT}${key}/`;
-  const inBoard = (path) => isLibraryPath(path) && path.startsWith(prefix);
+function buildManifest(body, key, saveId) {
+  const prefix = savePrefix(key, saveId);
+  const inSave = (path) => isLibraryPath(path) && path.startsWith(prefix);
   const text = (value, max) => String(value ?? "").slice(0, max);
   if (!Array.isArray(body.pins)) throw new BadRequest("Missing pins.");
 
@@ -135,7 +152,7 @@ function buildManifest(body, key) {
   const pins = body.pins.map((pin) => {
     if (!Array.isArray(pin?.files)) throw new BadRequest("Each pin needs its files.");
     const files = pin.files.map((f) => {
-      if (!inBoard(f?.path) || (f.thumb && !inBoard(f.thumb))) throw new BadRequest("A file isn't in this board.");
+      if (!inSave(f?.path) || (f.thumb && !inSave(f.thumb))) throw new BadRequest("A file isn't in this save.");
       count++;
       bytes += Number.isFinite(f.size) ? f.size : 0;
       return {
@@ -153,8 +170,9 @@ function buildManifest(body, key) {
   if (count > MAX_FILES) throw new BadRequest("That's more files than the Library takes at once.");
   const first = pins[0].files[0];
   return {
-    version: 1,
+    version: 2,
     key,
+    save: saveId,
     title: text(body.title, 200) || "Pinterest board",
     owner: text(body.owner, 100),
     source: text(body.source, 400),
@@ -179,34 +197,45 @@ export async function handleLibrary(request, env, { blob, fetchImpl = fetch } = 
     switch (body.action) {
       case "list":
         return json(200, { boards: await listBoards(blob) });
-      case "start": // clear any earlier copy of this board before saving it again
-        return json(200, { ok: true, removed: await deleteBoard(blob, requireKey(body.key)) });
+      case "start": // a fresh folder for this save; the earlier copy stays until it finishes
+        requireKey(body.key);
+        return json(200, { save: newSaveId() });
       case "save": {
         const key = requireKey(body.key);
+        const saveId = requireSave(body.save);
         const items = Array.isArray(body.items) ? body.items : [];
         if (!items.length || items.length > MAX_ITEMS) throw new BadRequest(`Send 1 to ${MAX_ITEMS} files at a time.`);
         for (const item of items) {
           if (!isMediaUrl(item?.url) || !validFile(item?.file)) throw new BadRequest("Only Pinterest files can be kept.");
         }
-        return json(200, await saveItems(blob, key, items, fetchImpl));
+        return json(200, await saveItems(blob, savePrefix(key, saveId), items, fetchImpl));
       }
       case "finish": {
         const key = requireKey(body.key);
-        const manifest = buildManifest(body, key);
-        await blob.put(`${ROOT}${key}/board.json`, JSON.stringify(manifest), {
+        const saveId = requireSave(body.save);
+        const manifest = buildManifest(body, key, saveId);
+        await blob.put(`${savePrefix(key, saveId)}board.json`, JSON.stringify(manifest), {
           access: "private",
           contentType: "application/json",
-          allowOverwrite: true,
         });
-        return json(200, { ok: true, board: summarize(manifest) });
+        // The new copy is complete: clear out earlier saves of this board.
+        const current = savePrefix(key, saveId);
+        const older = (await listAll(blob, boardPrefix(key))).filter((b) => !b.pathname.startsWith(current));
+        const removed = await deleteAll(blob, older);
+        return json(200, { ok: true, removed, board: summarize(manifest) });
       }
+      case "discard": // a save that was stopped: remove what it wrote
+        return json(200, {
+          ok: true,
+          removed: await deleteAll(blob, await listAll(blob, savePrefix(requireKey(body.key), requireSave(body.save)))),
+        });
       case "board": {
-        const manifest = await readManifest(blob, requireKey(body.key));
+        const manifest = await latestManifest(blob, requireKey(body.key));
         if (!manifest) return json(404, { error: "That board isn't in the Library.", code: "not_found" });
         return json(200, manifest);
       }
       case "delete":
-        return json(200, { ok: true, removed: await deleteBoard(blob, requireKey(body.key)) });
+        return json(200, { ok: true, removed: await deleteAll(blob, await listAll(blob, boardPrefix(requireKey(body.key)))) });
       default:
         return json(400, { error: "Unknown action.", code: "bad_request" });
     }

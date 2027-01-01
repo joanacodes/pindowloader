@@ -652,19 +652,21 @@ async function saveToLibrary() {
   let next = 0;
   let outcome = "done";
   let problem = "";
+  let saveId = "";
   const update = () =>
     progress(done, files.length, `Saving to your Library: ${done} of ${files.length}. Keep this page open.`);
   update();
 
   try {
-    await library({ action: "start", key: current.key }, signal);
+    // Each save gets its own folder; an earlier copy of the board stays until this one finishes.
+    saveId = (await library({ action: "start", key: current.key }, signal)).save;
     async function worker() {
       while (next < files.length) {
         if (signal.aborted) throw stopped();
         const batch = files.slice(next, next + KEEP_BATCH);
         next += batch.length;
         const res = await library(
-          { action: "save", key: current.key, items: batch.map((f) => ({ url: f.url, file: f.store })) },
+          { action: "save", key: current.key, save: saveId, items: batch.map((f) => ({ url: f.url, file: f.store })) },
           signal,
         );
         for (const item of res.saved) saved.set(item.file, item);
@@ -690,13 +692,23 @@ async function saveToLibrary() {
       });
     }
     await library(
-      { action: "finish", key: current.key, title: current.title, owner: current.owner, source: current.sourceUrl, pins: byPin },
+      {
+        action: "finish",
+        key: current.key,
+        save: saveId,
+        title: current.title,
+        owner: current.owner,
+        source: current.sourceUrl,
+        pins: byPin,
+      },
       signal,
     );
   } catch (err) {
     outcome = err.code === "locked" ? "locked" : err.name === "AbortError" ? "stopped" : "error";
     problem = err.message;
     controller.abort();
+    // Tidy up the half-written copy; the board's earlier copy, if any, is untouched.
+    if (saveId && outcome !== "locked") library({ action: "discard", key: current.key, save: saveId }).catch(() => {});
   } finally {
     await endTask(controller);
   }
@@ -704,9 +716,9 @@ async function saveToLibrary() {
   if (outcome === "locked") return;
   resetDock();
   if (outcome === "stopped") {
-    showDockNote("Stopped. Nothing was added to your Library.");
+    showDockNote("Stopped. Your Library is as it was.");
   } else if (outcome === "error") {
-    showDockNote(`${problem} Nothing was added to your Library.`);
+    showDockNote(`${problem} Your Library is as it was.`);
   } else {
     lastSavedKey = current.key;
     savedJob = null;
